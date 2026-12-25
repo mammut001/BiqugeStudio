@@ -221,6 +221,62 @@ class ReaderPreferencesTest {
     }
 
     @Test
+    fun ttsMultiVoice_defaultOffAndPersist() {
+        val prefs = TestSharedPreferences()
+        val readerPrefs = ReaderPreferences.get(prefs)
+
+        assertFalse(readerPrefs.ttsMultiVoice())
+        readerPrefs.setTtsMultiVoice(true)
+        assertTrue(ReaderPreferences.get(prefs).ttsMultiVoice())
+        readerPrefs.setTtsMultiVoice(false)
+        assertFalse(readerPrefs.ttsMultiVoice())
+    }
+
+    @Test
+    fun ttsRoleVoiceName_isPerRoleAndTrimmed() {
+        val prefs = TestSharedPreferences()
+        val readerPrefs = ReaderPreferences.get(prefs)
+
+        assertEquals("", readerPrefs.ttsRoleVoiceName("male"))
+        readerPrefs.setTtsRoleVoiceName("male", "  voice-m  ")
+        readerPrefs.setTtsRoleVoiceName("female", "voice-f")
+        assertEquals("voice-m", readerPrefs.ttsRoleVoiceName("male"))
+        assertEquals("voice-f", readerPrefs.ttsRoleVoiceName("female"))
+        assertEquals("", readerPrefs.ttsRoleVoiceName("dialogue"))
+        // The narrator's voice is a separate setting.
+        assertEquals("", readerPrefs.ttsVoiceName())
+
+        readerPrefs.setTtsRoleVoiceName("male", null)
+        assertEquals("", readerPrefs.ttsRoleVoiceName("male"))
+        assertEquals("voice-f", readerPrefs.ttsRoleVoiceName("female"))
+    }
+
+    @Test
+    fun ttsRolePitch_fallbackClampAndNaN() {
+        val prefs = TestSharedPreferences()
+        val readerPrefs = ReaderPreferences.get(prefs)
+
+        assertEquals(0.82f, readerPrefs.ttsRolePitch("male", 0.82f), 0.001f)
+        readerPrefs.setTtsRolePitch("male", 1.1f)
+        assertEquals(1.1f, readerPrefs.ttsRolePitch("male", 0.82f), 0.001f)
+        assertEquals(1.2f, readerPrefs.ttsRolePitch("female", 1.2f), 0.001f)
+
+        readerPrefs.setTtsRolePitch("male", 0.1f)
+        assertEquals(0.6f, readerPrefs.ttsRolePitch("male", 0.82f), 0.001f)
+        readerPrefs.setTtsRolePitch("male", 9f)
+        assertEquals(1.6f, readerPrefs.ttsRolePitch("male", 0.82f), 0.001f)
+        readerPrefs.setTtsRolePitch("male", Float.NaN)
+        assertEquals(0.82f, readerPrefs.ttsRolePitch("male", 0.82f), 0.001f)
+
+        // Corrupt stored values and a bad fallback are sanitized on read.
+        prefs.edit().putFloat("tts_role_pitch_male", Float.NaN).apply()
+        assertEquals(0.82f, readerPrefs.ttsRolePitch("male", 0.82f), 0.001f)
+        prefs.edit().putFloat("tts_role_pitch_male", 5f).apply()
+        assertEquals(1.6f, readerPrefs.ttsRolePitch("male", 0.82f), 0.001f)
+        assertEquals(1f, readerPrefs.ttsRolePitch("female", Float.NaN), 0.001f)
+    }
+
+    @Test
     fun searchHistory_pushDedupeCapAndClear() {
         val prefs = TestSharedPreferences()
         val readerPrefs = ReaderPreferences.get(prefs)

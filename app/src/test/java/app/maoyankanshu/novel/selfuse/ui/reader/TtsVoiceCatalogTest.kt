@@ -1,6 +1,7 @@
 package app.maoyankanshu.novel.selfuse.ui.reader
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -45,5 +46,15 @@ class TtsVoiceCatalogTest {
     fun filter_blankQuery_preservesInputOrder() {
         val result = TtsVoiceCatalog.filter(voices, "  ", TtsVoiceFilter.ALL)
         assertEquals(voices.map { it.name }, result.map { it.name })
+    }
+
+    @Test
+    fun isChinese_acceptsStandardAndVendorLanguageCodes() {
+        listOf("zh-CN", "zh_TW", "cmn-CN", "yue-HK", "zho-CHN", "chi", "chn-CHN").forEach {
+            assertTrue(it, TtsVoiceCatalog.isChinese(it))
+        }
+        listOf("en-US", "ja-JP", "", "zhx").forEach {
+            assertFalse(it, TtsVoiceCatalog.isChinese(it))
+        }
     }
 }

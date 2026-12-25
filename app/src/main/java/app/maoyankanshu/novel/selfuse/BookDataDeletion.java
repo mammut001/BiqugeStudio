@@ -11,5 +11,7 @@ public final class BookDataDeletion {
         LibraryStore.get(context).remove(bookId);
         ReadingHistory.get(context).remove(bookId);
         BookmarkStore.get(context).clear(bookId);
+        BookCastStore.get(context).clear(bookId);
+        ReaderPreferences.get(context).clearFindHistory(bookId);
     }
 }

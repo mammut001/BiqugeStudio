@@ -3,6 +3,8 @@ package app.maoyankanshu.novel.selfuse;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import app.maoyankanshu.novel.selfuse.ui.reader.TtsVoicePlan;
+
 /** Device-local reader preferences. */
 public final class ReaderPreferences {
     private static final String PREFS = "reader_preferences";
@@ -16,6 +18,12 @@ public final class ReaderPreferences {
     private static final String TTS_ENGINE = "tts_engine_package";
     /** TTS voice name; empty = engine-selected voice. */
     private static final String TTS_VOICE = "tts_voice_name";
+    /** Multi-voice read-aloud switch. Absent key → off (one voice, as before). */
+    private static final String TTS_MULTI_VOICE = "tts_multi_voice";
+    /** Per-role voice name; the role key is appended. */
+    private static final String TTS_ROLE_VOICE_PREFIX = "tts_role_voice_";
+    /** Per-role pitch; the role key is appended. */
+    private static final String TTS_ROLE_PITCH_PREFIX = "tts_role_pitch_";
     /** Body margin step: 0 narrow / 1 standard / 2 wide. Absent key → standard. */
     private static final String MARGIN = "reader_margin";
     private static final String FONT_FAMILY = "reader_font_family";
@@ -32,7 +40,7 @@ public final class ReaderPreferences {
     private static final String CUSTOM_FONT_NAME = "reader_custom_font_name";
     /** Auto page-turn interval in seconds; 0 = off. */
     private static final String AUTO_PAGE_TURN_SEC = "reader_auto_page_turn_sec";
-    /** TTS sleep timer in minutes; 0 = off. Not persisted across launches (session choice). */
+    /** TTS sleep timer in minutes; 0 = off. Persisted, so it survives app restarts. */
     private static final String TTS_SLEEP_MIN = "reader_tts_sleep_min";
     /** Recent search terms (local shelf + wikisource), newest first, capped. */
     private static final String SEARCH_HISTORY = "search_history_terms";
@@ -189,6 +197,57 @@ public final class ReaderPreferences {
         prefs.edit().putString(TTS_VOICE, name).apply();
     }
 
+    /** Read dialogue in separate voices during read-aloud. Default false. */
+    public boolean ttsMultiVoice() {
+        return prefs.getBoolean(TTS_MULTI_VOICE, false);
+    }
+
+    public void setTtsMultiVoice(boolean enabled) {
+        prefs.edit().putBoolean(TTS_MULTI_VOICE, enabled).apply();
+    }
+
+    /**
+     * Android TTS Voice.name for a role ("male" / "female" / "dialogue");
+     * empty = the narrator's voice.
+     */
+    public String ttsRoleVoiceName(String roleKey) {
+        if (roleKey == null || roleKey.isEmpty()) return "";
+        String raw = prefs.getString(TTS_ROLE_VOICE_PREFIX + roleKey, "");
+        return raw == null ? "" : raw.trim();
+    }
+
+    public void setTtsRoleVoiceName(String roleKey, String voiceName) {
+        if (roleKey == null || roleKey.isEmpty()) return;
+        String name = voiceName == null ? "" : voiceName.trim();
+        prefs.edit().putString(TTS_ROLE_VOICE_PREFIX + roleKey, name).apply();
+    }
+
+    /** Pitch for a role, clamped 0.6…1.6; [fallback] when never set or unreadable. */
+    public float ttsRolePitch(String roleKey, float fallback) {
+        float value = fallback;
+        if (roleKey != null && !roleKey.isEmpty()) {
+            value = prefs.getFloat(TTS_ROLE_PITCH_PREFIX + roleKey, fallback);
+        }
+        if (!Float.isFinite(value)) value = fallback;
+        if (!Float.isFinite(value)) value = 1f;
+        return clampRolePitch(value);
+    }
+
+    /** A non-finite pitch forgets the stored value, so reads return the caller's fallback. */
+    public void setTtsRolePitch(String roleKey, float pitch) {
+        if (roleKey == null || roleKey.isEmpty()) return;
+        String key = TTS_ROLE_PITCH_PREFIX + roleKey;
+        if (!Float.isFinite(pitch)) {
+            prefs.edit().remove(key).apply();
+            return;
+        }
+        prefs.edit().putFloat(key, clampRolePitch(pitch)).apply();
+    }
+
+    private static float clampRolePitch(float pitch) {
+        return Math.max(TtsVoicePlan.MIN_PITCH, Math.min(TtsVoicePlan.MAX_PITCH, pitch));
+    }
+
     /**
      * Seconds between automatic page turns while reading (0 = off).
      * Replaces legacy continuous pixel auto-scroll with Kindle-style timed paging.
@@ -203,7 +262,8 @@ public final class ReaderPreferences {
     }
 
     /**
-     * TTS sleep timer in minutes (0 = off). Session-scoped choice, clamped 0…180.
+     * TTS sleep timer in minutes (0 = off), clamped 0…180. Persisted across launches;
+     * the reader sets it back to off once the timer fires.
      */
     public int ttsSleepMin() {
         if (!prefs.contains(TTS_SLEEP_MIN)) return 0;

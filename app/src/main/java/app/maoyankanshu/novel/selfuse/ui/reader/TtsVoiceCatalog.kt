@@ -86,10 +86,11 @@ object TtsVoiceCatalog {
         )
     }
 
-    private fun isChinese(localeTag: String): Boolean {
+    /** Some engines report ISO 639-2 or vendor codes (`zho`, `chn`) instead of `zh`. */
+    internal fun isChinese(localeTag: String): Boolean {
         val language = localeTag.substringBefore('-').substringBefore('_')
-        return language.equals(Locale.CHINESE.language, ignoreCase = true) ||
-            language.equals("cmn", ignoreCase = true) ||
-            language.equals("yue", ignoreCase = true)
+        return language.lowercase(Locale.ROOT) in CHINESE_LANGUAGES
     }
+
+    private val CHINESE_LANGUAGES = setOf("zh", "zho", "chi", "chn", "cmn", "yue")
 }

@@ -488,6 +488,19 @@ class PageIndexTest {
     }
 
     @Test
+    fun unwrappedTextMapping_displayOffsetInvertsRawOffset() {
+        val raw = "甲乙\n丙丁\r\n\r\n戊己"
+        val mapped = PageIndex.unwrapHardLineBreaksWithRawOffsets(raw)
+
+        assertEquals(0, mapped.displayOffset(0))
+        assertEquals(mapped.text.indexOf('丙'), mapped.displayOffset(raw.indexOf('丙')))
+        assertEquals(mapped.text.indexOf('戊'), mapped.displayOffset(raw.indexOf('戊')))
+        assertEquals(mapped.text.length, mapped.displayOffset(raw.length))
+        // A removed line break maps to the character that follows it.
+        assertEquals(mapped.text.indexOf('丙'), mapped.displayOffset(raw.indexOf('\n')))
+    }
+
+    @Test
     fun approximatePageCount_andOffset_matchStartList() {
         val length = 2500
         val cpp = 1000

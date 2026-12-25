@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.File
@@ -42,16 +43,23 @@ enum class ReaderTtsState {
  * Other notes:
  * - Create TTS on the **main thread** (ColorOS onInit is unreliable off-main).
  * - Prefer system-default constructor; pin package only when user picks one.
+ *
+ * Multi-voice: [TtsSegmentPlanner] cuts the text into one-voice segments. The
+ * voice is set on the live engine just before each synthesis (the framework
+ * captures it per request) and pitch is applied at playback, so it also works
+ * with engines that ignore `setPitch`. The following segment is synthesized
+ * while the current one plays.
  */
 class ReaderTtsController(
     context: Context,
     private val onState: (ReaderTtsState) -> Unit,
     /**
-     * Fired on the main thread when a chunk **actually starts playing**
+     * Fired on the main thread when a segment **actually starts playing**
      * (not when synthesis is queued). `[start, endExclusive)` are offsets in the
-     * full body string passed to [start].
+     * full body string passed to [start]; `chunkStart` is where its natural
+     * chunk began, which is what page following should track.
      */
-    private val onChunkRange: (start: Int, endExclusive: Int) -> Unit = { _, _ -> },
+    private val onChunkRange: (start: Int, endExclusive: Int, chunkStart: Int) -> Unit = { _, _, _ -> },
     /**
      * Fired on main when app-owned synthesized playback starts and its duration is known.
      * Direct engine.speak fallback has no reliable duration and intentionally does not fire this.
@@ -62,6 +70,11 @@ class ReaderTtsController(
     private val onEnginesDiscovered: (List<TtsEngineOption>) -> Unit = {},
     /** Fired on main after an engine is ready with its available voices. */
     private val onVoicesDiscovered: (List<TtsVoiceOption>, String) -> Unit = { _, _ -> },
+    /**
+     * Fired on main when audio stops in mid-segment and that segment will be read
+     * again, so the UI can drop page turns it had scheduled for it.
+     */
+    private val onInterrupted: () -> Unit = {},
 ) {
     private val app = context.applicationContext
     private val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -83,8 +96,46 @@ class ReaderTtsController(
     private var pendingSynthOffset: Int = 0
     private var pendingChunkStart: Int = 0
     private var pendingChunkEnd: Int = 0
+    private var pendingFollowStart: Int = 0
+    /**
+     * Where page-turn timing starts. Past the first segment of a chunk it reaches
+     * one character back, so a page break between two segments still turns.
+     */
+    private var pendingCueStart: Int = 0
+    /** Id of the utterance whose callback may advance reading; anything else is stale. */
+    private var pendingUtteranceId: String? = null
+    private var pendingVoice: TtsRoleVoice = TtsVoicePlan.NARRATOR
     private var synthTimeout: Runnable? = null
     private var playbackTimeout: Runnable? = null
+
+    /** The next segment, synthesized ahead of time. */
+    private class Prefetch(
+        val generation: Int,
+        val segment: TtsSegment,
+        val file: File,
+        val utteranceId: String,
+    ) {
+        var ready = false
+    }
+
+    private var prefetch: Prefetch? = null
+
+    private val planner = TtsSegmentPlanner(TtsRoleAnalyzer::analyze, TtsRoleAnalyzer::windowAround)
+    @Volatile private var voicePlan = TtsVoicePlan()
+    /** Voice the engine was configured with: what the narrator uses. */
+    private var narratorVoice: Voice? = null
+    private var appliedVoiceName: String? = null
+    private var engineVoices: Map<String, Voice> = emptyMap()
+    /** Role voices that failed on this engine; they fall back to the narrator's voice. */
+    private val brokenVoices = HashSet<String>()
+    private var previewVoice: TtsRoleVoice = TtsVoicePlan.NARRATOR
+    private var pausedForFocus = false
+    /** Another app holds audio focus for now; the next playback must ask for it again. */
+    private var focusLost = false
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        main.post { onAudioFocusChanged(change) }
+    }
 
     @Volatile private var speaking = false
     @Volatile private var body: String = ""
@@ -115,11 +166,23 @@ class ReaderTtsController(
     fun setSpeechRate(rate: Float) {
         speechRate = TtsRate.clamp(rate)
         main.post {
+            // Audio synthesized ahead still has the old rate.
+            discardPrefetch()
             try {
                 tts?.setSpeechRate(speechRate)
             } catch (e: Exception) {
                 Log.w(TAG, "setSpeechRate failed", e)
             }
+        }
+    }
+
+    /** Changes who reads what. Takes effect from the next segment without rebuilding the engine. */
+    fun setVoicePlan(plan: TtsVoicePlan) {
+        if (plan == voicePlan) return
+        voicePlan = plan
+        main.post {
+            brokenVoices.clear()
+            discardPrefetch()
         }
     }
 
@@ -131,6 +194,7 @@ class ReaderTtsController(
         speaking = false
         previewing = false
         pendingStart = false
+        pausedForFocus = false
         speakGeneration.incrementAndGet()
         preferredEnginePackage = TtsEngineCatalog.normalizePackage(enginePackage)
         preferredVoiceName = voiceName.trim()
@@ -138,6 +202,7 @@ class ReaderTtsController(
         postState(ReaderTtsState.Preparing)
         main.post {
             stopPlaybackInternal()
+            abandonAudioFocus()
             createEngineOnMain()
         }
     }
@@ -147,20 +212,23 @@ class ReaderTtsController(
         speaking = false
         previewing = false
         pendingStart = false
+        pausedForFocus = false
         speakGeneration.incrementAndGet()
         preferredVoiceName = voiceName.trim()
         speechRate = TtsRate.clamp(rate)
         postState(ReaderTtsState.Preparing)
         main.post {
             stopPlaybackInternal()
+            abandonAudioFocus()
             createEngineOnMain()
         }
     }
 
     /** Starts a short engine-only test without changing the reader's page anchor. */
-    fun preview(): Boolean {
+    fun preview(voice: TtsRoleVoice = TtsVoicePlan.NARRATOR): Boolean {
         stop()
         previewing = true
+        previewVoice = voice
         return start(PREVIEW_TEXT, 0, isPreview = true)
     }
 
@@ -177,6 +245,9 @@ class ReaderTtsController(
         body = fullText
         offset = startOffset.coerceIn(0, fullText.length)
         speaking = true
+        pausedForFocus = false
+        pendingSynthOffset = offset
+        planner.reset()
         speakGeneration.incrementAndGet()
         if (!engineReady || tts == null) {
             Log.i(TAG, "start queued: engineReady=$engineReady hasTts=${tts != null}")
@@ -200,6 +271,7 @@ class ReaderTtsController(
         speaking = false
         previewing = false
         pendingStart = false
+        pausedForFocus = false
         val stopGeneration = speakGeneration.incrementAndGet()
         main.post {
             // A newer start() may have already advanced speakGeneration — do not
@@ -222,6 +294,7 @@ class ReaderTtsController(
         speaking = false
         previewing = false
         pendingStart = false
+        pausedForFocus = false
         speakGeneration.incrementAndGet()
         main.post {
             stopPlaybackInternal()
@@ -388,6 +461,14 @@ class ReaderTtsController(
             Log.w(TAG, "no preferred locale confirmed; keep engine and try speak")
         }
         applyPreferredVoice(engine)
+        narratorVoice = try {
+            engine.voice
+        } catch (_: Exception) {
+            null
+        }
+        appliedVoiceName = narratorVoice?.name
+        engineVoices = emptyMap()
+        brokenVoices.clear()
         try {
             engine.setSpeechRate(speechRate)
             engine.setPitch(1.0f)
@@ -396,6 +477,49 @@ class ReaderTtsController(
         }
         attachListener(engine, generation)
         return true
+    }
+
+    private fun voicesOf(engine: TextToSpeech): Map<String, Voice> {
+        if (engineVoices.isEmpty()) {
+            engineVoices = try {
+                engine.voices.orEmpty().associateBy { it.name }
+            } catch (e: Exception) {
+                Log.w(TAG, "voice list failed", e)
+                emptyMap()
+            }
+        }
+        return engineVoices
+    }
+
+    /** Puts the engine on [spec]'s voice, or back on the narrator's, before a synthesis. */
+    private fun applyVoice(engine: TextToSpeech, spec: TtsRoleVoice) {
+        val wanted = spec.voiceName
+        var roleVoice: Voice? = null
+        if (wanted.isNotBlank() && wanted !in brokenVoices) {
+            roleVoice = voicesOf(engine)[wanted]
+        }
+        val target = roleVoice ?: narratorVoice
+        if (target == null) {
+            // The engine never told us its voice: re-selecting the language resets it.
+            if (appliedVoiceName != null) {
+                applyPreferredLanguage(engine)
+                appliedVoiceName = null
+            }
+            return
+        }
+        if (target.name == appliedVoiceName) return
+        val selected = try {
+            engine.setVoice(target) == TextToSpeech.SUCCESS
+        } catch (e: Exception) {
+            Log.w(TAG, "setVoice failed=${target.name}", e)
+            false
+        }
+        if (selected) {
+            appliedVoiceName = target.name
+        } else if (roleVoice != null) {
+            brokenVoices.add(roleVoice.name)
+            applyVoice(engine, TtsVoicePlan.NARRATOR)
+        }
     }
 
     private fun applyPreferredVoice(engine: TextToSpeech) {
@@ -456,60 +580,55 @@ class ReaderTtsController(
             return
         }
 
-        var speakStart = -1
-        var speakEnd = -1
-        var chunk = ""
-        // Skip blank / whitespace-only paragraphs without deep recursion.
-        while (speaking && !destroyed.get()) {
-            if (offset >= body.length) {
-                speaking = false
-                previewing = false
-                abandonAudioFocus()
-                postState(ReaderTtsState.Ready)
+        // Blank and punctuation-only stretches are skipped by the planner.
+        val segment = nextSegment(offset)
+        if (segment == null) {
+            offset = body.length
+            speaking = false
+            previewing = false
+            discardPrefetch()
+            abandonAudioFocus()
+            postState(ReaderTtsState.Ready)
+            return
+        }
+        offset = segment.endExclusive
+        pendingChunkStart = segment.speakStart
+        pendingChunkEnd = segment.speakEnd
+        pendingFollowStart = segment.chunkStart
+        pendingCueStart = if (segment.start > segment.chunkStart) segment.start - 1 else segment.speakStart
+        pendingSynthOffset = segment.speakStart
+        pendingVoice = if (previewing) previewVoice else segment.voice
+
+        val ahead = prefetch
+        prefetch = null
+        if (ahead != null) {
+            val matches = ahead.generation == gen &&
+                ahead.segment.speakStart == segment.speakStart &&
+                ahead.segment.speakEnd == segment.speakEnd &&
+                ahead.segment.voice == segment.voice
+            if (matches) {
+                pendingSynthFile = ahead.file
+                pendingUtteranceId = ahead.utteranceId
+                if (ahead.ready) {
+                    pendingSynthFile = null
+                    playSynthesizedFile(ahead.file, gen)
+                } else {
+                    scheduleSynthTimeout(ahead.file, gen)
+                }
                 return
             }
-            val start = offset
-            val end = TtsSpeechChunks.nextChunkEnd(body, start)
-            if (end <= start) {
-                speaking = false
-                abandonAudioFocus()
-                postState(ReaderTtsState.Ready)
-                return
-            }
-            offset = end
-            val trimmed = TtsSpeechChunks.trimmedChunkRange(body, start, end)
-            if (trimmed.isEmpty()) continue
-            speakStart = trimmed.first
-            speakEnd = trimmed.last + 1
-            chunk = body.substring(speakStart, speakEnd)
-            break
+            deleteQuietly(ahead.file)
         }
-        if (!speaking || destroyed.get() || chunk.isEmpty() || speakStart < 0) return
 
-        pendingChunkStart = speakStart
-        pendingChunkEnd = speakEnd
-        pendingSynthOffset = speakStart
-
-        val file = File(cacheDir, "chunk_${gen}_$speakEnd.wav")
-        try {
-            if (file.exists()) file.delete()
-        } catch (_: Exception) {
-        }
+        val file = File(cacheDir, "chunk_${gen}_${segment.speakEnd}.wav")
+        deleteQuietly(file)
         pendingSynthFile = file
         scheduleSynthTimeout(file, gen)
 
-        val utteranceId = TtsUtteranceIds.synth(gen, speakEnd)
-        val params = Bundle().apply {
-            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
-        }
+        val utteranceId = TtsUtteranceIds.synth(gen, segment.speakEnd)
+        pendingUtteranceId = utteranceId
         try {
-            // Bake rate into the wav.
-            try {
-                engine.setSpeechRate(speechRate)
-            } catch (_: Exception) {
-            }
-            val result = engine.synthesizeToFile(chunk, params, file, utteranceId)
-            Log.i(TAG, "synthesizeToFile result=$result len=${chunk.length} file=${file.name}")
+            val result = synthesize(engine, segment, pendingVoice, file, utteranceId)
             if (result == TextToSpeech.ERROR) {
                 Log.w(TAG, "synthesizeToFile ERROR, try next engine")
                 retryCurrentChunkOrDirect(gen, "synthesizeToFile returned ERROR")
@@ -517,6 +636,109 @@ class ReaderTtsController(
         } catch (e: Exception) {
             Log.w(TAG, "synthesize failed", e)
             retryCurrentChunkOrDirect(gen, "synthesize exception")
+        }
+    }
+
+    /**
+     * A preview is always a single voice reading the sample sentence. Otherwise
+     * the stored plan, reduced to what this engine can actually do.
+     */
+    private fun activePlan(): TtsVoicePlan {
+        if (previewing) return TtsVoicePlan()
+        val plan = voicePlan
+        val engine = tts
+        if (!plan.enabled || engine == null) return plan
+        val voices = voicesOf(engine)
+        return plan.availableWhere { it in voices && it !in brokenVoices }
+    }
+
+    /** Role analysis runs on arbitrary book text; if it ever fails, keep reading in one voice. */
+    private fun nextSegment(from: Int): TtsSegment? = try {
+        planner.next(body, from, activePlan())
+    } catch (e: RuntimeException) {
+        singleVoiceSegment(from, e)
+    } catch (e: StackOverflowError) {
+        singleVoiceSegment(from, e)
+    }
+
+    private fun singleVoiceSegment(from: Int, cause: Throwable): TtsSegment? {
+        Log.e(TAG, "role analysis failed; reading this part with one voice", cause)
+        planner.reset()
+        return planner.next(body, from, TtsVoicePlan())
+    }
+
+    private fun synthesize(
+        engine: TextToSpeech,
+        segment: TtsSegment,
+        voice: TtsRoleVoice,
+        file: File,
+        utteranceId: String,
+    ): Int {
+        val text = body.substring(segment.speakStart, segment.speakEnd)
+        applyVoice(engine, voice)
+        // Bake rate into the wav; pitch is applied when it is played.
+        try {
+            engine.setSpeechRate(speechRate)
+        } catch (_: Exception) {
+        }
+        val params = Bundle().apply {
+            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+        }
+        val result = engine.synthesizeToFile(text, params, file, utteranceId)
+        Log.i(TAG, "synthesizeToFile result=$result len=${text.length} file=${file.name}")
+        return result
+    }
+
+    /** Synthesizes the segment after the current one so a change of voice does not stall. */
+    private fun prefetchNext(gen: Int) {
+        if (!speaking || destroyed.get() || previewing || prefetch != null) return
+        if (gen != speakGeneration.get()) return
+        val engine = tts ?: return
+        val segment = nextSegment(offset) ?: return
+        val file = File(cacheDir, "chunk_${gen}_${segment.speakEnd}_next.wav")
+        deleteQuietly(file)
+        val utteranceId = TtsUtteranceIds.prefetch(gen, segment.speakEnd)
+        try {
+            if (synthesize(engine, segment, segment.voice, file, utteranceId) != TextToSpeech.ERROR) {
+                prefetch = Prefetch(gen, segment, file, utteranceId)
+            }
+        } catch (e: Exception) {
+            // Not fatal: speakNext synthesizes it again and handles errors there.
+            Log.w(TAG, "prefetch failed", e)
+        }
+    }
+
+    private fun discardPrefetch() {
+        val ahead = prefetch ?: return
+        prefetch = null
+        deleteQuietly(ahead.file)
+    }
+
+    private fun deleteQuietly(file: File) {
+        try {
+            if (file.exists()) file.delete()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Plays [player]'s audio with the current segment's pitch; duration is unchanged. */
+    private fun applyPitch(player: MediaPlayer) {
+        val pitch = TtsVoicePlan.clampPitch(pendingVoice.pitch)
+        if (pitch == 1f) return
+        try {
+            player.playbackParams = player.playbackParams.setPitch(pitch)
+        } catch (e: Exception) {
+            Log.w(TAG, "pitch not supported", e)
+        }
+    }
+
+    private fun applyPitch(track: AudioTrack) {
+        val pitch = TtsVoicePlan.clampPitch(pendingVoice.pitch)
+        if (pitch == 1f) return
+        try {
+            track.playbackParams = track.playbackParams.setPitch(pitch)
+        } catch (e: Exception) {
+            Log.w(TAG, "pitch not supported", e)
         }
     }
 
@@ -532,6 +754,8 @@ class ReaderTtsController(
     ) {
         clearSynthTimeout()
         pendingSynthFile = null
+        discardPrefetch()
+        pendingUtteranceId = utteranceId
         requestAudioFocus()
         try {
             val params = Bundle().apply {
@@ -541,7 +765,11 @@ class ReaderTtsController(
                     AudioManager.STREAM_MUSIC.toString(),
                 )
             }
+            // No playback step here, so pitch has to be the engine's job.
+            applyVoice(engine, pendingVoice)
+            engine.setPitch(TtsVoicePlan.clampPitch(pendingVoice.pitch))
             val result = engine.speak(chunk, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            engine.setPitch(1.0f)
             Log.i(TAG, "fallback speak result=$result")
             if (result == TextToSpeech.ERROR) {
                 if (!tryNextEngine(gen, "direct speak returned ERROR")) {
@@ -583,14 +811,11 @@ class ReaderTtsController(
             mp.setDataSource(file.absolutePath)
             mp.setOnCompletionListener {
                 main.post {
+                    deleteQuietly(file)
+                    // The watchdog may already have moved on; advancing twice skips text.
+                    if (mediaPlayer !== mp) return@post
                     clearPlaybackTimeout()
-                    try {
-                        file.delete()
-                    } catch (_: Exception) {
-                    }
-                    if (mediaPlayer === mp) {
-                        stopMediaPlayerOnly()
-                    }
+                    stopMediaPlayerOnly()
                     if (!speaking || destroyed.get() || gen != speakGeneration.get()) return@post
                     speakNext()
                 }
@@ -614,6 +839,7 @@ class ReaderTtsController(
             mp.prepare()
             val knownDurationMs = mp.duration.toLong().takeIf { it > 0L }
             mp.start()
+            applyPitch(mp)
             mediaPlayer = mp
             // Watchdog must never race ahead of audible playback. Prefer the actual synthesized
             // media duration; only fall back to a deliberately generous character estimate.
@@ -628,6 +854,7 @@ class ReaderTtsController(
                 TAG,
                 "MediaPlayer started size=${file.length()} durationMs=${knownDurationMs ?: -1} watchdogMs=$playTimeoutMs",
             )
+            prefetchNext(gen)
         } catch (e: Exception) {
             Log.w(TAG, "MediaPlayer play failed", e)
             try {
@@ -649,6 +876,23 @@ class ReaderTtsController(
         val trimmed = TtsSpeechChunks.trimmedChunkRange(body, rawStart, rawEnd)
         clearSynthTimeout()
         pendingSynthFile = null
+        // A role voice that cannot synthesize is not an engine failure: read this
+        // part with the narrator's voice and stay on the engine.
+        val roleVoice = pendingVoice.voiceName
+        if (roleVoice.isNotBlank() && roleVoice !in brokenVoices && appliedVoiceName == roleVoice) {
+            brokenVoices.add(roleVoice)
+            discardPrefetch()
+            // Drop the old request: the retry needs its own id and file, and must
+            // not wait in the engine's queue behind a synthesis that hangs.
+            speakGeneration.incrementAndGet()
+            try {
+                engine?.stop()
+            } catch (_: Exception) {
+            }
+            offset = rawStart
+            speakNext()
+            return
+        }
         if (tryNextEngine(gen, reason)) return
         if (engine == null || trimmed.isEmpty()) {
             speakNext()
@@ -669,9 +913,12 @@ class ReaderTtsController(
         val nextIndex = engineTryIndex + 1
         if (nextIndex >= engineTryOrder.size) return false
 
+        onInterrupted()
         val retryOffset = pendingSynthOffset.coerceIn(0, body.length)
         offset = retryOffset
         pendingSynthFile = null
+        pendingUtteranceId = null
+        discardPrefetch()
         clearSynthTimeout()
         stopMediaPlayerOnly()
         stopAudioTrackOnly()
@@ -719,7 +966,13 @@ class ReaderTtsController(
                         if (destroyed.get()) return@post
                         if (generation != initGeneration.get()) return@post
                         if (utterGen == null || utterGen != speakGeneration.get()) return@post
-                        if (TtsUtteranceIds.isSynth(id)) {
+                        val ahead = prefetch
+                        if (ahead != null && ahead.utteranceId == id) {
+                            ahead.ready = true
+                            return@post
+                        }
+                        if (id != pendingUtteranceId) return@post
+                        if (!TtsUtteranceIds.isSpeak(id)) {
                             // synthesizeToFile finished → play in our process.
                             val file = pendingSynthFile
                             clearSynthTimeout()
@@ -756,6 +1009,13 @@ class ReaderTtsController(
             val utterGen = TtsUtteranceIds.parseGeneration(id)
             if (utterGen != null && utterGen != speakGeneration.get()) return@post
             Log.w(TAG, "utterance error id=$utteranceId code=$errorCode")
+            val ahead = prefetch
+            if (ahead != null && ahead.utteranceId == id) {
+                // Nothing is lost: speakNext synthesizes it again when its turn comes.
+                discardPrefetch()
+                return@post
+            }
+            if (id.isNotEmpty() && id != pendingUtteranceId) return@post
             val file = pendingSynthFile
             clearSynthTimeout()
             pendingSynthFile = null
@@ -765,7 +1025,8 @@ class ReaderTtsController(
             }
             if (!speaking || destroyed.get()) return@post
             val gen = utterGen ?: speakGeneration.get()
-            if (TtsUtteranceIds.isSynth(id) && tts != null) {
+            // A prefetch id lands here once speakNext has adopted it.
+            if ((TtsUtteranceIds.isSynth(id) || TtsUtteranceIds.isPrefetch(id)) && tts != null) {
                 fallbackCurrentChunk(gen, "TTS synthesis error")
             } else if (!tryNextEngine(gen, "direct speak error")) {
                 // Same chunk exhausted every engine — skip forward rather than hang.
@@ -779,7 +1040,10 @@ class ReaderTtsController(
         stopAudioTrackOnly()
         clearSynthTimeout()
         clearPlaybackTimeout()
+        pendingSynthFile?.let(::deleteQuietly)
         pendingSynthFile = null
+        pendingUtteranceId = null
+        discardPrefetch()
         try {
             tts?.stop()
         } catch (_: Exception) {
@@ -854,8 +1118,8 @@ class ReaderTtsController(
                     object : AudioTrack.OnPlaybackPositionUpdateListener {
                         override fun onMarkerReached(player: AudioTrack?) {
                             main.post {
-                                clearPlaybackTimeout()
                                 if (audioTrack !== track) return@post
+                                clearPlaybackTimeout()
                                 audioTrack = null
                                 try {
                                     track.stop()
@@ -876,6 +1140,7 @@ class ReaderTtsController(
                     },
                 )
                 audioTrack = track
+                applyPitch(track)
                 track.play()
                 if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     Log.w(TAG, "AudioTrack playState=${track.playState}; falling back")
@@ -900,6 +1165,7 @@ class ReaderTtsController(
                     TAG,
                     "AudioTrack started size=${file.length()} rate=${wav.sampleRate} channels=${wav.channels} durationMs=$knownDurationMs watchdogMs=$playTimeoutMs",
                 )
+                prefetchNext(gen)
                 true
             }
         } catch (e: Exception) {
@@ -1075,12 +1341,16 @@ class ReaderTtsController(
     }
 
     private fun requestAudioFocus() {
-        if (hasAudioFocus) return
+        if (hasAudioFocus) {
+            if (!focusLost) return
+            abandonAudioFocus()
+        }
+        focusLost = false
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                     .setAudioAttributes(playbackAudioAttributes())
-                    .setOnAudioFocusChangeListener { }
+                    .setOnAudioFocusChangeListener(focusListener)
                     .build()
                 focusRequest = req
                 hasAudioFocus =
@@ -1088,7 +1358,7 @@ class ReaderTtsController(
             } else {
                 @Suppress("DEPRECATION")
                 hasAudioFocus = audioManager.requestAudioFocus(
-                    null,
+                    focusListener,
                     AudioManager.STREAM_MUSIC,
                     AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
                 ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
@@ -1106,12 +1376,44 @@ class ReaderTtsController(
                 focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
             } else {
                 @Suppress("DEPRECATION")
-                audioManager.abandonAudioFocus(null)
+                audioManager.abandonAudioFocus(focusListener)
             }
         } catch (_: Exception) {
         }
         hasAudioFocus = false
         focusRequest = null
+    }
+
+    /**
+     * A call or another player takes over: stop for good on a permanent loss, and
+     * pause then re-read the interrupted segment after a temporary one. The state
+     * stays Speaking while paused, so the speaker button still stops reading.
+     */
+    private fun onAudioFocusChanged(change: Int) {
+        if (destroyed.get()) return
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                // Idle but still holding focus: let go, so the next read asks again.
+                if (speaking || pausedForFocus) stop() else abandonAudioFocus()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                focusLost = true
+                if (!speaking || pendingStart) return
+                pausedForFocus = true
+                speaking = false
+                offset = pendingSynthOffset.coerceIn(0, body.length)
+                speakGeneration.incrementAndGet()
+                stopPlaybackInternal()
+                onInterrupted()
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                focusLost = false
+                if (!pausedForFocus) return
+                pausedForFocus = false
+                speaking = true
+                speakNext()
+            }
+        }
     }
 
     /**
@@ -1149,11 +1451,12 @@ class ReaderTtsController(
         if (gen != speakGeneration.get()) return
         val start = pendingChunkStart
         val end = pendingChunkEnd
+        val followStart = pendingFollowStart.coerceIn(0, start.coerceAtLeast(0))
         if (end <= start) return
         fun fire() {
             if (destroyed.get() || previewing || !speaking) return
             if (gen != speakGeneration.get()) return
-            onChunkRange(start, end)
+            onChunkRange(start, end, followStart)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             fire()
@@ -1167,7 +1470,7 @@ class ReaderTtsController(
         val duration = durationMs?.takeIf { it > 1L } ?: return
         if (destroyed.get() || previewing || !speaking) return
         if (gen != speakGeneration.get()) return
-        val start = pendingChunkStart
+        val start = pendingCueStart.coerceAtMost(pendingChunkStart)
         val end = pendingChunkEnd
         if (end <= start) return
         fun fire() {
