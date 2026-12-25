@@ -41,6 +41,10 @@ class TtsSegmentPlanner(
     private var trustedEnd = 0
     private var spans: List<TtsRoleSpan> = emptyList()
 
+    // Kept across [reset], so a speaker sounds the same however the position was reached.
+    private var genderText: String? = null
+    private val speakerGenders = HashMap<String, TtsGender>()
+
     /** Forgets the current chunk and the analyzed window, e.g. before a new start or seek. */
     fun reset() {
         chunkText = null
@@ -140,7 +144,7 @@ class TtsSegmentPlanner(
         if (sameInput && from == analyzedFrom && to == analyzedTo) return spans
 
         val names = knownNames.toSet()
-        spans = analyze(text, from, to, names)
+        spans = withKnownGenders(text, analyze(text, from, to, names))
         analyzedText = text
         analyzedNames = names
         analyzedFrom = from
@@ -153,6 +157,25 @@ class TtsSegmentPlanner(
             to - minOf(TtsSpeechChunks.MAX_CHUNK_CHARS, (to - from) / 4)
         }
         return spans
+    }
+
+    /**
+     * A window may miss what settled a speaker's gender earlier: fill it in from the
+     * first window of this text that knew it. A gender the window does give stays.
+     */
+    private fun withKnownGenders(text: String, found: List<TtsRoleSpan>): List<TtsRoleSpan> {
+        if (genderText !== text) {
+            genderText = text
+            speakerGenders.clear()
+        }
+        for (span in found) {
+            val speaker = span.speaker ?: continue
+            if (span.gender != TtsGender.UNKNOWN) speakerGenders.getOrPut(speaker) { span.gender }
+        }
+        return found.map { span ->
+            val known = span.speaker?.let { speakerGenders[it] }
+            if (span.gender == TtsGender.UNKNOWN && known != null) span.copy(gender = known) else span
+        }
     }
 
     /**

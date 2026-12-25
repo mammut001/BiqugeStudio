@@ -218,6 +218,24 @@ class TtsSegmentPlannerTest {
     }
 
     @Test
+    fun aSpeakersGenderSurvivesALaterWindowAndReset() {
+        val text = "“走。”\n“好。”"
+        var gender = TtsGender.MALE
+        val planner = TtsSegmentPlanner(
+            { _, from, to, _ -> listOf(TtsRoleSpan(from, to, TtsSpeechKind.DIALOGUE, "林动", gender)) },
+            { full, offset -> offset until full.length },
+        )
+        assertEquals(roles.male, planner.next(text, 0, roles)?.voice)
+
+        gender = TtsGender.UNKNOWN
+        planner.reset()
+        assertEquals(roles.male, planner.next(text, 4, roles)?.voice)
+
+        // Another text starts afresh.
+        assertEquals(roles.dialogue, planner.next(String(text.toCharArray()), 0, roles)?.voice)
+    }
+
+    @Test
     fun newTextInstanceCastNamesOrResetAnalyzeAgain() {
         val text = "甲说了话。"
         val copy = String(text.toCharArray())

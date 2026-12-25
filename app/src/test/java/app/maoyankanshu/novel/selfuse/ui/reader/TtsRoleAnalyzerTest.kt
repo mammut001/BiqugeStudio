@@ -277,6 +277,129 @@ class TtsRoleAnalyzerTest {
         assertEquals(listOf("張三", "李四", "王五"), speakers(text))
     }
 
+    @Test
+    fun aPronounOwnerOrPlaceIsNotTheSpeaker() {
+        assertEquals(listOf(TtsGender.FEMALE), genders("“多吃点。”他妈妈笑道。"))
+        assertEquals(listOf(TtsGender.FEMALE), genders("“你就是林轩？”他身旁的紫衣少女问道。"))
+        assertEquals(listOf(TtsGender.FEMALE), genders("他耳边响起一道清冷的女声：“站住。”"))
+        assertEquals(listOf(TtsGender.MALE), genders("她爸爸沉声道：“不行。”"))
+        assertEquals(listOf(TtsGender.UNKNOWN), genders("他师父笑道：“好。”"))
+        // Still about 他 himself.
+        assertEquals(listOf(TtsGender.MALE), genders("他身后背着剑，笑道：“走。”"))
+        assertEquals(listOf(TtsGender.MALE), genders("他孩子气地笑道：“我赢了。”"))
+        assertEquals(listOf(TtsGender.MALE), genders("他低沉的声音响起：“过来。”"))
+    }
+
+    @Test
+    fun adverbsAndMannerWordsAreNotPartOfTheName() {
+        for ((line, name) in listOf(
+            "韩立略一沉吟，说道：“此事可行。”" to "韩立",
+            "李四则笑道：“好。”" to "李四",
+            "王林才道：“走。”" to "王林",
+            "张三毫不在意，笑道：“小事。”" to "张三",
+            "张三咧嘴笑道：“小事。”" to "张三",
+            "张三含笑道：“小事。”" to "张三",
+            "张三惊道：“什么？”" to "张三",
+            "张三头也不回道：“走了。”" to "张三",
+            "张三无奈道：“好吧。”" to "张三",
+            "张三赶紧道：“我去。”" to "张三",
+            "张三温言道：“别怕。”" to "张三",
+            "李清月好奇地问：“然后呢？”" to "李清月",
+        )) {
+            assertEquals(line, listOf(name), speakers(line))
+            assertEquals(line, listOf(name), quoted(line, setOf(name)).map { it.speaker })
+        }
+        assertEquals(listOf("林则徐"), speakers("林则徐道：“禁烟。”"))
+        assertEquals(listOf("叶惊云"), speakers("叶惊云道：“走。”"))
+    }
+
+    @Test
+    fun mannerWordsAreNotSpeakers() {
+        for (line in listOf(
+            "他拍了拍她的肩膀，安抚道：“别怕。”",
+            "他笑了笑，温言道：“没事的。”",
+            "他脸色一变，霍然起身道：“走！”",
+            "他闻言，沈聲道：“好。”",
+        )) {
+            assertEquals(line, listOf<String?>(null), speakers(line))
+            assertEquals(line, listOf(TtsGender.MALE), genders(line))
+        }
+        assertEquals(listOf("林轩"), speakers("林轩拍了拍她的手，温言道：“没事的。”"))
+        assertEquals(listOf("温言"), speakers("温言笑道：“好。”"))
+    }
+
+    @Test
+    fun aClauseWithItsOwnSubjectIsNotSubjectless() {
+        assertEquals(listOf<String?>(null), speakers("张三接通电话，对面传来一个女人的声音：“是我。”"))
+        assertEquals(listOf("李四"), speakers("张三摇了摇头，站在一旁的李四忍不住道：“我去吧。”"))
+        assertEquals(listOf("苏雨柔"), speakers("林轩正要离开，却听苏雨柔轻声道：“等一下。”"))
+        assertEquals(listOf("张三"), speakers("张三笑了笑，站在门口的台阶上说道：“走。”"))
+    }
+
+    @Test
+    fun anotherPersonsTagDoesNotShareTheName() {
+        val two = "张三笑道：“跟我走。”她摇头道：“我不去。”"
+        assertEquals(listOf("张三", null), speakers(two))
+        assertEquals(listOf(TtsGender.UNKNOWN, TtsGender.FEMALE), genders(two))
+
+        assertEquals(listOf(null, "张薇"), speakers("“你去哪？”我问。张薇笑着说：“上班。”"))
+        assertEquals(listOf(null, "张三"), speakers("“你来了。”李清月放下书。张三笑道：“嗯。”"))
+
+        val same = "张三笑道：“走。”他顿了顿道：“快点。”"
+        assertEquals(listOf("张三", "张三"), speakers(same))
+        assertEquals(listOf(TtsGender.MALE, TtsGender.MALE), genders(same))
+    }
+
+    @Test
+    fun aContinuedPronounTagSettlesTheNameElsewhere() {
+        val text = "林动道：“走。”他顿了顿，又道：“快点。”\n林动笑道：“好。”"
+        assertEquals(List(3) { TtsGender.MALE }, genders(text))
+
+        val other = "张三问道：“走吗？”她点头道：“走。”\n张三笑道：“好。”"
+        assertEquals(listOf(TtsGender.UNKNOWN, TtsGender.FEMALE, TtsGender.UNKNOWN), genders(other))
+    }
+
+    @Test
+    fun aListenersPronounDoesNotSettleTheGender() {
+        val text = listOf(
+            "顾北辰皱眉道：“过来。”她没有动。",
+            "顾北辰道：“听话。”她咬了咬唇。",
+            "顾北辰笑道：“真乖。”她瞪了他一眼。",
+        ).joinToString("\n")
+        assertEquals(
+            listOf(TtsCharacter("顾北辰", TtsGender.UNKNOWN, 3)),
+            TtsRoleAnalyzer.detectCast(text, 0, text.length),
+        )
+    }
+
+    @Test
+    fun aSoundOpeningAParagraphIsNarration() {
+        assertNarrationOnly("“砰！”房门被人一脚踹开。")
+        assertNarrationOnly("“轰！”恐怖的气浪席卷四方。")
+        assertEquals(listOf(TtsSpeechKind.DIALOGUE), kinds("“呜呜。”她哭着说。"))
+    }
+
+    @Test
+    fun beingInTheCastKeepsTheTitlesGender() {
+        val text = "王姑娘笑道：“你来了。”"
+        val known = setOf("王姑娘")
+        assertEquals(listOf(TtsGender.FEMALE), quoted(text, known).map { it.gender })
+        assertEquals(
+            listOf(TtsCharacter("王姑娘", TtsGender.FEMALE, 1)),
+            TtsRoleAnalyzer.detectCast(text, 0, text.length, known),
+        )
+    }
+
+    @Test
+    fun aLineSplitByItsTagCountsOnce() {
+        val text = "“好吧，”王五叹道，“我认输。”"
+        assertEquals(emptyList<TtsCharacter>(), TtsRoleAnalyzer.detectCast(text, 0, text.length))
+        assertEquals(
+            listOf(TtsCharacter("王五", TtsGender.UNKNOWN, 1)),
+            TtsRoleAnalyzer.detectCast(text, 0, text.length, setOf("王五")),
+        )
+    }
+
     // Alternation ------------------------------------------------------------
 
     @Test
@@ -449,5 +572,30 @@ class TtsRoleAnalyzerTest {
         assertEquals(1_498_000..1_504_099, TtsRoleAnalyzer.windowAround(book, 1_500_000))
         val solid = "乙".repeat(1_000_000)
         assertEquals(498_000..504_000, TtsRoleAnalyzer.windowAround(solid, 500_000))
+    }
+
+    @Test
+    fun windowReachesBackToTheTagOfALongSpeech() {
+        // Lines of 100 and 500 chars: the speech starts at 5000, its last paragraph at 8500.
+        val narration = ("丙".repeat(98) + "。\n").repeat(50)
+        val tag = "她缓缓道：“" + "乙".repeat(492) + "。\n"
+        val middle = ("“" + "甲".repeat(497) + "。\n").repeat(6)
+        val end = "“" + "甲".repeat(496) + "。”\n"
+        val text = narration + tag + middle + end + narration.repeat(2)
+
+        val range = TtsRoleAnalyzer.windowAround(text, 8600)
+        assertEquals(5000..12_699, range)
+        val span = TtsRoleAnalyzer.analyze(text, range.first, range.last + 1)
+            .first { 8600 >= it.start && 8600 < it.endExclusive }
+        assertEquals(TtsGender.FEMALE, span.gender)
+    }
+
+    @Test
+    fun windowTakesInTheRestOfASpeechAtItsEnd() {
+        val narration = ("丙".repeat(98) + "。\n").repeat(39)
+        val opening = "“" + "甲".repeat(997) + "。\n"
+        val closing = "“" + "甲".repeat(96) + "。”\n"
+        val text = narration + opening + "\n" + closing + narration
+        assertEquals(0..5000, TtsRoleAnalyzer.windowAround(text, 0))
     }
 }

@@ -13,6 +13,10 @@ object TtsRoleAnalyzer {
     private const val LOOKAHEAD_CHARS = 4000
     private const val ALIGN_SLACK_CHARS = 1000
 
+    /** Farthest a window stretches to keep a speech over several paragraphs whole. */
+    private const val SPEECH_LOOKBACK_CHARS = 6000
+    private const val SPEECH_LOOKAHEAD_CHARS = 3000
+
     /** Longest quote on one line, and longest reach of a quote over hard-wrapped lines. */
     private const val MAX_QUOTE_CHARS = 1500
     private const val MAX_WRAPPED_CHARS = 500
@@ -50,7 +54,18 @@ object TtsRoleAnalyzer {
             "喃喃|讪|訕|尴|尷|故作|假装|假裝|思索|思考|思忖|犹豫|猶豫|迟疑|遲疑|马上|馬上|蓦|驀|霍然|陡然|愕然|恍然|" +
             "傲然|悠然|黯然|讶然|訝然|愤然|憤然|温声|溫聲|温和|溫和|干笑|乾笑|干咳|乾咳|咳|莞|嫣然|白了|" +
             "仰头|仰頭|扭头|扭頭|侧头|側頭|歪头|歪着|搓|捂|攥|握着|握著|放下|端起|拿起|递|遞|停下|停住|停了|" +
-            "脚步|腳步|手一|手中|手指"
+            "脚步|腳步|手一|手中|手指|" +
+            // Manner words that sit between a name and its speech verb.
+            "无奈|無奈|好奇|疑惑|惊讶|驚訝|诧异|詫異|激动|激動|兴奋|興奮|赶紧|趕緊|赶忙|趕忙|急忙|认真|認真|得意|不禁|忍不住|" +
+            // These start with a surname character and would otherwise pass as names.
+            "安抚|安撫|高呼|高喊|高叫|祝贺|祝賀|祝福(?=道|说|說)|温言|溫言|许诺|許諾|沈声|沈聲|庄重|莊重|雷霆|龙颜|龍顏|" +
+            // Adverbs that would otherwise be swallowed by a two-character name.
+            "略一|略略|稍一|稍稍|头也|頭也|才(?=道|说|說|开口|開口)"
+
+    // What may also follow a name, without making a clause that starts with it subjectless.
+    private const val AFTER_NAME =
+        "毫不|毫无|毫無|漫不|满不|滿不|面不|并(?=不|没|未)|並(?=不|沒|未)|含笑|含着|含著|赔笑|賠笑|咧嘴|咧开|咧開|" +
+            "眯眼|眯着|眯著|眯起|惊道|驚道|惊呼|驚呼|奇道|(?:则|則|亦|遂)(?=(?:$ACTION))"
 
     // Other ways a clause without a subject may begin.
     private const val MORE_LEAD =
@@ -62,7 +77,7 @@ object TtsRoleAnalyzer {
             "扑哧|撲哧|冷|淡|轻|輕|柔|低|" +
             "一边|一邊|一面|一脸|一臉|一把|一愣|一怔|一笑|这才|這才"
 
-    private val NAME_BOUNDARY = Regex("^(?:的|这|這|那|一|不|$ACTION)")
+    private val NAME_BOUNDARY = Regex("^(?:的|这|這|那|一|不|$ACTION|$AFTER_NAME)")
     private val VERB_LEAD = Regex("^(?:$ACTION|$MORE_LEAD)")
 
     private val VERB_END = Regex(
@@ -122,7 +137,8 @@ object TtsRoleAnalyzer {
         "^(?:只见|只見|只听|只聽|就见|就見|却见|卻見|这时候|這時候|这时|這時|此时|此時|那时|忽然|突然|随即|隨即|接着|接著|" +
             "然后|然後|于是|於是|然而|不过|不過|只是|但是|可是|但|而后|而後|而|果然|当下|當下|方才|一旁的|身旁的|身边的|" +
             "身邊的|旁边的|旁邊的|对面的|對面的|门外的|門外的|身后的|身後的|一边的|一邊的|为首的|為首的|领头的|領頭的|" +
-            "其中|这下|這下|倒是)",
+            "其中|这下|這下|倒是|" +
+            "(?:却听|卻聽|便听|便聽|就听|就聽|又听|又聽|便见|便見)(?![了到见見得完着著过過话話从從闻聞说說出]))",
     )
     private val PERCEPTION = Regex("听见|聽見|听到|聽到|听得|聽得")
     private val ECHO = Regex("^(?:这|這|此|后|後|了|声|聲|完|罢|罷|他|她|的|之)")
@@ -157,11 +173,14 @@ object TtsRoleAnalyzer {
             "鄭重|温和|溫和|温声|溫聲|温柔|溫柔|安静|安靜|安慰|安然|安心|程度|段时|段時|雷声|雷聲|雷鸣|雷鳴|龙椅|龍椅|龙头|" +
             "龍頭|谢谢|謝謝|许久|許久|许多|許多|严肃|嚴肅|严厉|嚴厲|钟声|鐘聲|汤药|湯藥|史上|余光|余下|丁点|叶子|葉子|柳眉|" +
             "胡乱|胡亂|胡说|胡說|胡扯|纪念|紀念|康复|季节|季節|童声|童聲|毛病|熊熊|楚楚|凌空|凌乱|凌亂|莫非|莫要|莫名|莫急|" +
-            "莫怕|孟浪|唐突|黎明|岳父|岳母|齐声|齊聲|齐齐|齊齊|顾不|顧不|顾左|顧左|洪亮|云淡|雲淡|云云|华丽|華麗)",
+            "莫怕|孟浪|唐突|黎明|岳父|岳母|齐声|齊聲|齐齐|齊齊|顾不|顧不|顾左|顧左|洪亮|云淡|雲淡|云云|华丽|華麗|" +
+            "安抚|安撫|高呼|高喊|高叫|祝贺|祝賀|祝福(?=道|说|說)|沈声|沈聲|庄重|莊重|霍然|" +
+            // These can be names too: only the words that follow them tell.
+            "(?:温言|溫言|许诺|許諾)(?=道|说|說|安|相|劝|勸|软|軟|细语|細語)|雷霆(?=大怒|震怒|之)|(?:龙颜|龍顏)(?=大|震))",
     )
     private val TITLE_SUFFIXES = listOf(
         "姑娘", "小姐", "公子", "先生", "夫人", "太太", "老师", "老師", "师兄", "師兄", "师姐", "師姐", "师弟", "師弟",
-        "师妹", "師妹", "掌门", "掌門", "长老", "長老", "老爷", "老爺", "少爷", "少爺", "大人", "医生", "醫生", "大夫",
+        "师妹", "師妹", "掌门", "掌門", "长老", "長老", "老爷", "老爺", "少爷", "少爺", "大人", "医生", "醫生", "大夫", "秀才",
         "道长", "道長", "叔", "伯", "婶", "嬸", "嫂", "哥", "姐", "爷", "爺", "兄", "总", "總",
     )
     private const val BAD_GIVEN =
@@ -184,15 +203,52 @@ object TtsRoleAnalyzer {
         "舅", "哥", "弟", "兄", "少年", "青年", "汉子", "漢子", "大汉", "大漢", "老者", "老头", "老頭", "和尚", "太子",
         "王子", "陛下", "皇帝",
     )
+    // Who else a clause opening with 他 or 她 may be about.
+    private val FEMALE_KIN =
+        Regex("^(?:老婆|女朋友|妻子|女儿|女兒|弟妹|[大小二三四老亲親]?(?:妈|媽|娘|姑姑|姨|姐|妹|嫂))")
+    private val MALE_KIN = Regex("^(?:老公|男朋友|丈夫|儿子|兒子|[大小二三四老亲親]?(?:爸|爹|哥|弟|兄|叔|舅))")
+    private val COMPANION = Regex("^(?:朋友|同学|同學|同事|室友|秘书|秘書|助理|弟子|徒弟)")
+    private val SAME_PERSON =
+        Regex("^(?:(?:小?孩子|小孩|男子|男人|女子|女人|少年|少女)(?:气|氣|般|似|汉|漢|心|时|時)|老人家|大人大量|这人|這人|那人)")
+
+    /** 对面 as a place: "他对面前的少女道" is 对 followed by 面前, and he is speaking. */
+    private const val OPPOSITE = "(?:对面|對面)(?![前色带帶无無露目容含如]|[红紅]耳|不改|沉[如似])"
+    private val BESIDE = Regex(
+        "^(?:身边|身邊|身旁|身侧|身側|身后|身後|身前|背后|背後|$OPPOSITE|面前|前方|后方|後方|头顶|頭頂|怀里|懷里|懷裡|懷裏|" +
+            "耳|脑|腦)",
+    )
+    private val SOUNDING = Regex("传来|傳來|响起|響起|传出|傳出")
+    private val VOICE = Regex("声音|聲音|嗓音|[男女][声聲]")
+    private val FEMALE_VOICE = Regex("女[声聲]|女[^，,]{0,8}(?:声音|聲音|嗓音)")
+    private val MALE_VOICE = Regex("男[声聲]|男[^，,]{0,8}(?:声音|聲音|嗓音)")
+
+    /** "对面传来…": whoever is over there, not the subject of the clause before. */
+    private val ACROSS = Regex("^(?:对方(?!才)|對方(?!才)|$OPPOSITE)")
+
+    /** "站在一旁的李四": the subject follows the place. */
+    private val PLACED = Regex("^(?:站在|坐在)[^的，,]{0,8}[旁边邊后後前侧側处處口上下中里裡面]的")
+
+    /** "石阶上" and "柳树下" start like a surname but are places, not people. */
+    private val PLACE_END = Regex("[上下中里裡内內旁边邊前后後侧側处處]$")
+
+    // A tag clause saying that the same person speaks on.
+    private val RESUMES = Regex("接着|接著|继续|繼續")
+    private val PAUSES = Regex("顿了顿|頓了頓|停了停|说完|說完|说着|说著|說著|說着|随即|隨即")
+
+    private val HE = Regex("(?<!其)他(?![们們])")
+    private val SHE = Regex("她(?![们們])")
+
     private const val FEMALE_NAME_CHARS = "娜婷娟芳妍嫣婉媛娇嬌丽麗莉薇蓉倩雯梅兰蘭瑶瑤琳玲萍霞"
     private const val MALE_NAME_CHARS = "刚剛强強伟偉勇军軍峰龙龍虎豪杰傑磊鹏鵬涛濤斌雄彪"
 
     private val SENTENCE_BREAKS = charArrayOf('。', '！', '？', '!', '?', '；', ';')
     private val SENTENCE_STOPS = charArrayOf('。', '！', '？', '!', '?', '；', ';', '“', '「', '『', '"', '＂')
+    private val CLAUSE_STOPS = SENTENCE_STOPS + charArrayOf('，', ',', '：', ':')
 
     private class Line(val start: Int, val end: Int, val hardBreak: Boolean)
 
-    private class Actor(val name: String?, val gender: TtsGender)
+    /** [pronoun] is set when the clause only says 他, 她, 我 or 你. */
+    private class Actor(val name: String?, val gender: TtsGender, val pronoun: Char? = null)
 
     /** The clause names nobody: look at the clause before it. */
     private val NO_SUBJECT = Actor(null, TtsGender.UNKNOWN)
@@ -200,7 +256,7 @@ object TtsRoleAnalyzer {
     /** Several people, or someone the rules cannot identify: stop looking. */
     private val GENERIC = Actor(null, TtsGender.UNKNOWN)
 
-    private class PreTag(val actor: Actor, val hasVerb: Boolean)
+    private class PreTag(val actor: Actor, val hasVerb: Boolean, val sentence: String)
 
     private class Quote(
         val open: Int,
@@ -215,6 +271,9 @@ object TtsRoleAnalyzer {
         var actor: Actor? = null
         var blocked = false
         var inferredName: String? = null
+
+        /** The narration [actor] was read from. */
+        var tag = ""
     }
 
     private class Paragraph(val start: Int, val end: Int) {
@@ -261,6 +320,16 @@ object TtsRoleAnalyzer {
                 start--
             }
         }
+        // A speech over several paragraphs repeats the opening mark on each, and only
+        // the paragraph it started in says who is speaking.
+        if (start > 0 && text[start - 1] == '\n') {
+            val earliest = (anchor - SPEECH_LOOKBACK_CHARS).coerceAtLeast(0)
+            while (opensWithQuote(text, start)) {
+                val previous = previousLineStart(text, start, earliest)
+                if (previous < 0) break
+                start = previous
+            }
+        }
 
         var last = (anchor + LOOKAHEAD_CHARS).coerceAtMost(length - 1)
         if (last < length - 1) {
@@ -273,7 +342,48 @@ object TtsRoleAnalyzer {
                 last++
             }
         }
-        return start..last
+        return start..speechEnd(text, last)
+    }
+
+    private fun opensWithQuote(text: String, lineStart: Int): Boolean {
+        var i = lineStart
+        while (i < text.length && text[i] != '\n' && isBlankChar(text[i])) i++
+        return i < text.length && isOpener(text[i])
+    }
+
+    /** Start of the non-blank line before [lineStart]; -1 if none starts at or after [earliest]. */
+    private fun previousLineStart(text: String, lineStart: Int, earliest: Int): Int {
+        var end = lineStart
+        while (end > earliest) {
+            var i = end - 1
+            while (i > earliest && text[i - 1] != '\n') i--
+            if (i > 0 && text[i - 1] != '\n') return -1
+            if ((i until end).any { !isBlankChar(text[it]) }) return i
+            end = i
+        }
+        return -1
+    }
+
+    /**
+     * [last], or the end of the quote-led lines that follow it: a long paragraph of a
+     * speech is only recognised when the window also holds what comes after it.
+     */
+    private fun speechEnd(text: String, last: Int): Int {
+        if (text[last] != '\n') return last
+        val limit = (last + SPEECH_LOOKAHEAD_CHARS).coerceAtMost(text.length - 1)
+        var result = last
+        var next = last + 1
+        while (next <= limit) {
+            var end = next
+            while (end < limit && text[end] != '\n') end++
+            if (text[end] != '\n' && end < text.length - 1) break
+            if ((next..end).any { !isBlankChar(text[it]) }) {
+                if (!opensWithQuote(text, next)) break
+                result = end
+            }
+            next = end + 1
+        }
+        return result
     }
 
     /**
@@ -322,6 +432,12 @@ object TtsRoleAnalyzer {
     private fun isSpeechClause(clause: String): Boolean =
         endsWithSpeechVerb(clause) || THOUGHT_END.containsMatchIn(clause)
 
+    /** "又道" or "接着说"; "又羞又恼" is not one. */
+    private fun resumes(tag: String): Boolean =
+        RESUMES.containsMatchIn(tag) || tag.count { it == '又' } == 1
+
+    private fun goesOn(tag: String): Boolean = resumes(tag) || PAUSES.containsMatchIn(tag)
+
     private fun stripFillers(clause: String): String {
         var rest = clause
         while (true) {
@@ -346,6 +462,8 @@ object TtsRoleAnalyzer {
         private val quotes = ArrayList<Quote>()
         private val paragraphs = ArrayList<Paragraph>()
         private val titled = HashMap<String, TtsGender>()
+        /** From "他又道" after a named line; UNKNOWN once such tags disagree. */
+        private val tagged = HashMap<String, TtsGender>()
         private val maleVotes = HashMap<String, Int>()
         private val femaleVotes = HashMap<String, Int>()
 
@@ -386,10 +504,16 @@ object TtsRoleAnalyzer {
 
         fun cast(knownNames: Set<String>): List<TtsCharacter> {
             val counts = LinkedHashMap<String, Int>()
-            for (quote in quotes) {
-                if (quote.kind == TtsSpeechKind.NARRATION) continue
-                val name = quote.actor?.name ?: continue
-                counts[name] = (counts[name] ?: 0) + 1
+            for (paragraph in paragraphs) {
+                var previous: Quote? = null
+                for (quote in paragraph.speech) {
+                    val before = previous
+                    previous = quote
+                    val name = quote.actor?.name ?: continue
+                    // "“好吧，”王五叹道，“我认输。”" is one line, not two.
+                    if (before != null && before.actor?.name == name && splitByTag(before, quote)) continue
+                    counts[name] = (counts[name] ?: 0) + 1
+                }
             }
             val result = ArrayList<TtsCharacter>()
             for ((name, count) in counts) {
@@ -398,6 +522,15 @@ object TtsRoleAnalyzer {
                 }
             }
             return result.sortedByDescending { it.lines }
+        }
+
+        /** Whether [second] is the rest of the sentence [first] broke off for its tag. */
+        private fun splitByTag(first: Quote, second: Quote): Boolean {
+            if (!first.closed) return false
+            val last = s[first.end - 2]
+            if (last != '，' && last != ',') return false
+            val between = compact(first.end, second.open)
+            return between.endsWith("，") || between.endsWith(",")
         }
 
         private fun splitLines(): List<Line> {
@@ -592,8 +725,10 @@ object TtsRoleAnalyzer {
                     if (embeddedBefore || embeddedAfter) return TtsSpeechKind.NARRATION
                 }
             }
+            // A sound opening a paragraph ("“砰！”房门开了。") is nobody's line.
             if (sounds == letters &&
-                (SOUND_AFTER.containsMatchIn(after) || (before.isEmpty() && after.isEmpty()))
+                (SOUND_AFTER.containsMatchIn(after) ||
+                    (before.isEmpty() && (after.isEmpty() || !isSpeechClause(afterClause))))
             ) {
                 return TtsSpeechKind.NARRATION
             }
@@ -622,6 +757,8 @@ object TtsRoleAnalyzer {
                 } else {
                     postTag(quote, postEnd) ?: pre?.actor
                 }
+                // postTag keeps its own clause; otherwise the lead-in gave the actor.
+                if (quote.tag.isEmpty() && pre != null) quote.tag = pre.sentence
                 if (actor === GENERIC) {
                     quote.blocked = true
                 } else {
@@ -629,7 +766,7 @@ object TtsRoleAnalyzer {
                 }
             }
             for (i in 0 until speech.size - 1) splitQuoteBeat(speech[i], speech[i + 1])
-            shareInParagraph(speech)
+            shareInParagraph(paragraph)
         }
 
         /** "张三笑道：" or a colon after an action, in the text leading up to a quote. */
@@ -645,7 +782,7 @@ object TtsRoleAnalyzer {
             val hasVerb = isSpeechClause(clauses[clauses.size - 1])
             if (!hasVerb && !colon) return null
             val actor = subjectOfSentence(clauses) ?: return null
-            return PreTag(actor, hasVerb)
+            return PreTag(actor, hasVerb, sentence)
         }
 
         private fun subjectOfSentence(clauses: List<String>): Actor? {
@@ -694,7 +831,9 @@ object TtsRoleAnalyzer {
                 return null
             }
             val actor = subjectOf(first)
-            return if (actor === NO_SUBJECT) null else actor
+            if (actor === NO_SUBJECT) return null
+            quote.tag = sentence
+            return actor
         }
 
         /** "A，"她叹了口气，"B": one speaker even without a speech verb. */
@@ -708,34 +847,70 @@ object TtsRoleAnalyzer {
             if (between.indexOfAny(SENTENCE_STOPS) >= 0) return
             if (REACTION.containsMatchIn(between) || NOT_A_TAG.containsMatchIn(between)) return
             val actor = subjectOf(between.substring(0, between.indexOfAny(charArrayOf('，', ',', '：', ':'))))
-            if (actor !== NO_SUBJECT && actor !== GENERIC) first.actor = actor
+            if (actor !== NO_SUBJECT && actor !== GENERIC) {
+                first.actor = actor
+                first.tag = between
+            }
         }
 
-        private fun shareInParagraph(speech: List<Quote>) {
-            var name: String? = null
-            var gender = TtsGender.UNKNOWN
+        private fun shareInParagraph(paragraph: Paragraph) {
+            val speech = paragraph.speech
+            val names = speech.mapNotNull { it.actor?.name }.distinct()
+            if (names.size > 1) return
+            val name = names.firstOrNull()
+
+            // The tags that speak of one person. "我" and "你" never do. Next to a name,
+            // "他" or "她" does only when its clause says the same speech goes on.
+            val same = ArrayList<Quote>()
+            var onSpeaker = false
             for (quote in speech) {
                 val actor = quote.actor ?: continue
-                val actorName = actor.name
-                if (actorName != null) {
-                    if (name != null && name != actorName) return
-                    name = actorName
-                }
-                if (actor.gender != TtsGender.UNKNOWN) {
-                    if (gender != TtsGender.UNKNOWN && gender != actor.gender) return
-                    gender = actor.gender
-                }
+                onSpeaker = actor.pronoun != '我' && actor.pronoun != '你' &&
+                    (name == null || actor.name != null ||
+                        (onSpeaker && actor.pronoun != null && goesOn(quote.tag)))
+                if (onSpeaker) same.add(quote)
+            }
+            var gender = TtsGender.UNKNOWN
+            for (quote in same) {
+                val own = quote.actor?.gender ?: continue
+                if (own == TtsGender.UNKNOWN) continue
+                if (gender != TtsGender.UNKNOWN && gender != own) return
+                gender = own
             }
             if (name == null && gender == TtsGender.UNKNOWN) return
-            for (quote in speech) {
+
+            // An untagged quote belongs to them unless someone else was tagged last.
+            var theirs = true
+            for ((index, quote) in speech.withIndex()) {
                 val actor = quote.actor
                 if (actor != null) {
+                    theirs = quote in same
+                    if (!theirs) continue
+                    if (name != null && actor.pronoun != null && resumes(quote.tag)) {
+                        noteTaggedGender(name, actor.gender)
+                    }
                     val merged = if (actor.gender != TtsGender.UNKNOWN) actor.gender else gender
                     quote.actor = Actor(actor.name ?: name, merged)
-                } else if (!quote.blocked) {
-                    quote.actor = Actor(name, gender)
+                } else if (theirs && !quote.blocked) {
+                    val next = if (index + 1 < speech.size) speech[index + 1].open else paragraph.end
+                    if (name == null || !namesAnother(quote.end, next, name)) {
+                        quote.actor = Actor(name, gender)
+                    }
                 }
             }
+        }
+
+        private fun noteTaggedGender(name: String, gender: TtsGender) {
+            val before = tagged[name]
+            tagged[name] = if (before == null || before == gender) gender else TtsGender.UNKNOWN
+        }
+
+        /** Whether the narration right after a quote is about somebody else by name. */
+        private fun namesAnother(from: Int, to: Int, name: String): Boolean {
+            val after = compact(from, minOf(to, from + CONTEXT_CHARS)).trimStart('，', ',')
+            val cut = after.indexOfAny(CLAUSE_STOPS)
+            val other = subjectOf(if (cut >= 0) after.substring(0, cut) else after).name
+            return other != null && other != name
         }
 
         /** The clause's subject, [NO_SUBJECT] or [GENERIC]. Objects never count. */
@@ -743,9 +918,17 @@ object TtsRoleAnalyzer {
             val c = stripFillers(clause)
             if (c.isEmpty()) return NO_SUBJECT
             if (GROUP.containsMatchIn(c) || PLURAL.containsMatchIn(c)) return GENERIC
+            if (ACROSS.containsMatchIn(c)) return GENERIC
             for (name in known) {
                 if (c.startsWith(name) && endsName(c, name.length)) {
-                    return withOwner(Actor(name, TtsGender.UNKNOWN), c, name.length)
+                    // Being in the cast must not lose what "王姑娘" says by itself.
+                    val title = TITLE_SUFFIXES.firstOrNull { name.length > it.length && name.endsWith(it) }
+                    val actor = if (title != null) {
+                        titledActor(name, genderOfTitle(title))
+                    } else {
+                        Actor(name, TtsGender.UNKNOWN)
+                    }
+                    return withOwner(actor, c, name.length)
                 }
             }
             val noun = DESCRIPTOR.find(c)
@@ -759,10 +942,62 @@ object TtsRoleAnalyzer {
                 '我', '你' -> TtsGender.UNKNOWN
                 else -> null
             }
-            if (pronoun != null) return withOwner(Actor(null, pronoun), c, 1)
+            if (pronoun != null) {
+                if (pronoun != TtsGender.UNKNOWN) otherThanPronoun(c)?.let { return it }
+                return withOwner(Actor(null, pronoun, c[0]), c, 1)
+            }
             val named = namedActor(c)
             if (named != null) return withOwner(named, c, named.name?.length ?: 0)
+            val place = PLACED.find(c)
+            if (place != null) personIn(c.substring(place.range.last + 1))?.let { return it }
             return if (VERB_LEAD.containsMatchIn(c)) NO_SUBJECT else GENERIC
+        }
+
+        /**
+         * "他妈妈", "他身旁的少女" and "他耳边响起一道女声" are not about 他. Returns who
+         * they are about, or null when the clause is about 他 or 她 after all.
+         */
+        private fun otherThanPronoun(c: String): Actor? {
+            val rest = c.substring(1)
+            if (SAME_PERSON.containsMatchIn(rest)) return null
+            val compound = MALE_COMPOUNDS.firstOrNull { rest.startsWith(it) }
+            val companion = COMPANION.find(rest)?.value
+            val female = FEMALE_KIN.find(rest)?.value
+            val male = MALE_KIN.find(rest)?.value
+            val kin = compound ?: companion ?: female ?: male
+            val noun = DESCRIPTOR.find(rest)
+            if (kin != null || noun != null) {
+                val gender = when {
+                    compound != null -> TtsGender.MALE
+                    companion != null -> TtsGender.UNKNOWN
+                    female != null -> TtsGender.FEMALE
+                    male != null -> TtsGender.MALE
+                    else -> genderOfTitle(noun?.groupValues?.get(1).orEmpty())
+                }
+                val length = maxOf(kin?.length ?: 0, noun?.value?.length ?: 0)
+                val actor = if (gender == TtsGender.UNKNOWN) GENERIC else Actor(null, gender)
+                return withOwner(actor, c, 1 + length)
+            }
+            val place = rest.removePrefix("的")
+            if (!BESIDE.containsMatchIn(place)) return null
+            val de = place.indexOf('的')
+            if (de >= 0) personIn(place.substring(de + 1))?.let { return it }
+            if (!SOUNDING.containsMatchIn(place) || !VOICE.containsMatchIn(place)) return null
+            return when {
+                FEMALE_VOICE.containsMatchIn(place) -> Actor(null, TtsGender.FEMALE)
+                MALE_VOICE.containsMatchIn(place) -> Actor(null, TtsGender.MALE)
+                else -> GENERIC
+            }
+        }
+
+        /** The person [phrase] starts with: a name, a descriptor or a pronoun, else null. */
+        private fun personIn(phrase: String): Actor? {
+            val noun = DESCRIPTOR.find(phrase)
+            // "母亲身旁" is still a place.
+            if (noun != null && BESIDE.containsMatchIn(phrase.substring(noun.range.last + 1))) return null
+            val actor = subjectOf(phrase)
+            if (actor === NO_SUBJECT || actor === GENERIC) return null
+            return if (PLACE_END.containsMatchIn(actor.name.orEmpty())) null else actor
         }
 
         /** "X的母亲" speaks as the mother; "X的声音" is still X. */
@@ -845,7 +1080,7 @@ object TtsRoleAnalyzer {
         private fun collectVotes() {
             for (paragraph in paragraphs) {
                 val names = paragraph.speech.mapNotNull { it.actor?.name }.distinct()
-                if (names.size != 1) continue
+                if (names.size != 1 || mentionsBoth(paragraph)) continue
                 val name = names[0]
                 var quoteIndex = 0
                 var previous = '。'
@@ -869,11 +1104,25 @@ object TtsRoleAnalyzer {
             }
         }
 
+        /** Whether the narration has both a 他 and a 她: then either may be the listener. */
+        private fun mentionsBoth(paragraph: Paragraph): Boolean {
+            val narration = StringBuilder()
+            var cursor = paragraph.start
+            for (quote in paragraph.speech) {
+                narration.append(compact(cursor, quote.open)).append('。')
+                cursor = quote.end
+            }
+            narration.append(compact(cursor, paragraph.end))
+            return HE.containsMatchIn(narration) && SHE.containsMatchIn(narration)
+        }
+
         private fun genderOfName(name: String): TtsGender {
             val title = titled[name]
             if (title != null) return title
             val male = maleVotes[name] ?: 0
             val female = femaleVotes[name] ?: 0
+            if (tagged[name] == TtsGender.MALE && female == 0) return TtsGender.MALE
+            if (tagged[name] == TtsGender.FEMALE && male == 0) return TtsGender.FEMALE
             val total = male + female
             if (total >= MIN_GENDER_VOTES) {
                 return when {
