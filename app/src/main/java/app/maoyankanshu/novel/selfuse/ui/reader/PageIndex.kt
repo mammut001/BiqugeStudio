@@ -31,6 +31,17 @@ object PageIndex {
     ) {
         fun rawOffset(displayOffset: Int): Int =
             rawOffsets[displayOffset.coerceIn(0, rawOffsets.lastIndex)]
+
+        /** First displayed offset whose raw offset is at or after [rawOffset]. */
+        fun displayOffset(rawOffset: Int): Int {
+            var low = 0
+            var high = rawOffsets.lastIndex
+            while (low < high) {
+                val mid = (low + high) ushr 1
+                if (rawOffsets[mid] < rawOffset) low = mid + 1 else high = mid
+            }
+            return low
+        }
     }
 
     /**

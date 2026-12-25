@@ -86,6 +86,12 @@ class BookmarkStoreTest {
     }
 
     @Test
+    fun excerpt_collapsesNewlinesTabsAndIdeographicSpaces() {
+        val body = "雨停了。\n\n\u3000\u3000小路很滑。\r\n\t大家慢慢走。"
+        assertEquals("雨停了。 小路很滑。 大家慢慢走。", BookmarkStore.excerpt(body, 0))
+    }
+
+    @Test
     fun removingLastBookmarkDropsPreferenceKeyAndInvalidIdsAreSafe() {
         val prefs = TestPreferences()
         val store = BookmarkStore(prefs)

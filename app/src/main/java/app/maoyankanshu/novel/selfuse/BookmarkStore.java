@@ -90,7 +90,8 @@ public final class BookmarkStore {
         int e = end;
         while (e < body.length() && e < end + 8 && !Character.isWhitespace(body.charAt(e))) e++;
         String raw = body.substring(Math.max(0, s), Math.min(body.length(), Math.max(s, e)));
-        String collapsed = raw.replaceAll("\s+", " ").trim();
+        // \p{Z} adds the ideographic space (U+3000), which plain \s misses on the JVM.
+        String collapsed = raw.replaceAll("[\\s\\p{Z}]+", " ").trim();
         if (collapsed.length() > 76) collapsed = collapsed.substring(0, 76).trim() + "\u2026";
         StringBuilder out = new StringBuilder();
         if (start > 0) out.append("\u2026");

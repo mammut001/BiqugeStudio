@@ -144,6 +144,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlin.math.roundToInt
 import app.maoyankanshu.novel.selfuse.Book
+import app.maoyankanshu.novel.selfuse.BookCastStore
 import app.maoyankanshu.novel.selfuse.BookmarkStore
 import app.maoyankanshu.novel.selfuse.LibraryStore
 import app.maoyankanshu.novel.selfuse.R
@@ -228,6 +229,14 @@ fun ReaderScreen(
     var ttsVoices by remember { mutableStateOf<List<TtsVoiceOption>>(emptyList()) }
     var showVoiceManagerSheet by remember { mutableStateOf(false) }
     var ttsSleepMin by remember { mutableIntStateOf(preferences.ttsSleepMin()) }
+    // Multi-voice: role voices are global, the cast is per book.
+    val castStore = remember { BookCastStore.get(context) }
+    var ttsCast by remember(book.id) { mutableStateOf(castStore.load(book.id)) }
+    var ttsVoicePlan by remember(book.id) {
+        mutableStateOf(TtsVoicePlanStore.load(preferences, ttsCast))
+    }
+    var ttsDetectedCast by remember(book.id) { mutableStateOf<List<TtsCharacter>>(emptyList()) }
+    var ttsCastScanning by remember(book.id) { mutableStateOf(false) }
     var autoPageTurnSec by remember { mutableIntStateOf(preferences.autoPageTurnSec()) }
     var batteryPercent by remember { mutableIntStateOf(-1) }
     var batteryCharging by remember { mutableStateOf(false) }
@@ -962,16 +971,21 @@ fun ReaderScreen(
     var ttsChunkPlayback by remember(book.id) { mutableStateOf<TtsChunkPlayback?>(null) }
     /** Body snapshot used by the active TTS session (offsets from controller.start). */
     val ttsSpeakBodyRef = remember { mutableStateOf("") }
+    /** Natural chunk the page last followed; the voices inside one chunk must not re-jump. */
+    val ttsFollowedChunk = remember { intArrayOf(-1) }
     var ttsController by remember { mutableStateOf<ReaderTtsController?>(null) }
     if (textFullyLoaded) {
         DisposableEffect(book.id) {
             val ctrl = ReaderTtsController(
                 context = context,
                 onState = { ttsState = it },
-                onChunkRange = { start, _ ->
+                onChunkRange = { start, _, chunkStart ->
                     // Cancel any delayed turns from the previous audio chunk immediately.
                     ttsChunkPlayback = null
-                    ttsChunkJump.value(start)
+                    if (chunkStart != ttsFollowedChunk[0]) {
+                        ttsFollowedChunk[0] = chunkStart
+                        ttsChunkJump.value(start)
+                    }
                     val body = ttsSpeakBodyRef.value
                     ttsHighlightRange = if (body.isEmpty()) {
                         null
@@ -990,20 +1004,23 @@ fun ReaderScreen(
                 onEnginesDiscovered = { list ->
                     if (list.isNotEmpty()) ttsEngines = list
                 },
+                // The saved voice is never cleared here: this also fires with another
+                // engine's voices, or none, after a temporary engine failure. The
+                // controller falls back to the engine default when it is missing.
                 onVoicesDiscovered = { list, activeName ->
                     ttsVoices = list
-                    if (ttsVoiceName.isNotEmpty() && list.none { it.name == ttsVoiceName }) {
-                        // Stale preference after engine switch — clear so prepare stops
-                        // retrying a missing voice name every time.
-                        ttsVoiceName = ""
-                        preferences.setTtsVoiceName("")
-                    }
                     if (activeName.isNotEmpty() && ttsVoiceName.isEmpty()) {
                         ttsVoiceName = activeName
                     }
                 },
+                // The segment is read again: forget its page turns so it jumps back.
+                onInterrupted = {
+                    ttsChunkPlayback = null
+                    ttsFollowedChunk[0] = -1
+                },
             )
             ttsController = ctrl
+            ctrl.setVoicePlan(ttsVoicePlan)
             ctrl.prepare(
                 rate = TtsRate.clamp(preferences.ttsRate()),
                 enginePackage = TtsEngineCatalog.normalizePackage(preferences.ttsEnginePackage()),
@@ -1024,10 +1041,19 @@ fun ReaderScreen(
     // engine failover so the current paragraph does not blink off mid-session.
     // Sleep timer: stop TTS when the countdown elapses. Restarting playback
     // re-arms it; stopping or changing the selection cancels the pending stop.
-    LaunchedEffect(ttsState, ttsSleepMin, book.id) {
-        if (ttsState != ReaderTtsState.Speaking || !TtsSleepTimer.isEnabled(ttsSleepMin)) return@LaunchedEffect
+    // An engine failover passes through Preparing and must not restart the count.
+    var ttsSessionActive by remember { mutableStateOf(false) }
+    LaunchedEffect(ttsState) {
+        when (ttsState) {
+            ReaderTtsState.Speaking -> ttsSessionActive = true
+            ReaderTtsState.Ready, ReaderTtsState.Unavailable -> ttsSessionActive = false
+            ReaderTtsState.Preparing -> Unit
+        }
+    }
+    LaunchedEffect(ttsSessionActive, ttsSleepMin, book.id) {
+        if (!ttsSessionActive || !TtsSleepTimer.isEnabled(ttsSleepMin)) return@LaunchedEffect
         delay(TtsSleepTimer.delayMs(ttsSleepMin))
-        if (ttsState == ReaderTtsState.Speaking) {
+        if (ttsSessionActive) {
             ttsController?.stop()
             ttsSleepMin = TtsSleepTimer.OFF_MIN
             preferences.setTtsSleepMin(TtsSleepTimer.OFF_MIN)
@@ -1101,6 +1127,30 @@ fun ReaderScreen(
             if (pagerState.currentPage != cue.fromPage) return@LaunchedEffect
             pagerState.scrollToPage(cue.page)
         }
+    }
+
+    // Speakers of the current chapter for the voice sheet, scanned only when it is shown.
+    // A name added by hand is searched for too, so the scan follows the set of names.
+    val ttsCastNames = ttsCast.map { it.name }.toSet()
+    LaunchedEffect(showVoiceManagerSheet, ttsVoicePlan.enabled, chaptersLoaded, ttsCastNames, book.id) {
+        if (!showVoiceManagerSheet) {
+            // The next opening may be in another chapter.
+            ttsDetectedCast = emptyList()
+            ttsCastScanning = false
+            return@LaunchedEffect
+        }
+        if (!ttsVoicePlan.enabled || !textFullyLoaded) return@LaunchedEffect
+        ttsCastScanning = true
+        val text = book.text
+        val range = TtsVoicePlanStore.castScanRange(
+            chapterStarts = chapters.map { it.start },
+            offset = currentReadingOffset(),
+            length = text.length,
+        )
+        ttsDetectedCast = withContext(Dispatchers.Default) {
+            TtsRoleAnalyzer.detectCast(text, range.first, range.last + 1, ttsCastNames)
+        }
+        ttsCastScanning = false
     }
 
     // Load installed engines (Oplus / Google / 讯飞 / …) for the picker.
@@ -1182,6 +1232,7 @@ fun ReaderScreen(
         // controller offsets even if book.text is replaced later under the same id.
         val start = currentReadingOffset()
         ttsSpeakBodyRef.value = book.text
+        ttsFollowedChunk[0] = -1
         ttsHighlightRange = TtsSpeechChunks.paragraphRangeContaining(book.text, start)
             .takeUnless { it.isEmpty() }
         val started = ttsController?.start(book.text, start) == true
@@ -1197,6 +1248,7 @@ fun ReaderScreen(
         val start = TtsSpeechChunks.paragraphSpeechStart(book.text, absoluteOffset) ?: return false
         val range = TtsSpeechChunks.paragraphRangeContaining(book.text, start)
         ttsSpeakBodyRef.value = book.text
+        ttsFollowedChunk[0] = -1
         ttsHighlightRange = range.takeUnless { it.isEmpty() }
         val started = ttsController?.start(book.text, start) == true
         if (started) menuVisible = false
@@ -1283,6 +1335,12 @@ fun ReaderScreen(
             context.getString(R.string.reader_tts_engine_switching),
             Toast.LENGTH_SHORT,
         ).show()
+    }
+
+    /** Re-reads the multi-voice settings and hands them to the running session. */
+    fun refreshVoicePlan() {
+        ttsVoicePlan = TtsVoicePlanStore.load(preferences, ttsCast)
+        ttsController?.setVoicePlan(ttsVoicePlan)
     }
 
     fun applyTtsVoice(voiceName: String) {
@@ -1420,6 +1478,11 @@ fun ReaderScreen(
                     val displayBody = remember(pageBody) {
                         PageIndex.unwrapHardLineBreaks(pageBody)
                     }
+                    // Highlight and tap offsets are in the raw book; the page shows
+                    // unwrapped text, so both need this map.
+                    val displayMapping = remember(pageBody) {
+                        PageIndex.unwrapHardLineBreaksWithRawOffsets(pageBody)
+                    }
                     // Left/right book-style turn: 3D tilt about the vertical edge while the
                     // pager scrolls (finger swipe or tap animateScrollToPage).
                     val pageOffset =
@@ -1477,7 +1540,8 @@ fun ReaderScreen(
                             highlightColor,
                         ) {
                             ttsFollowHighlightAnnotated(
-                                pageBody = displayBody,
+                                displayBody = displayBody,
+                                mapping = displayMapping,
                                 pageStartOffset = pageStartOffset,
                                 highlight = ttsHighlightRange,
                                 highlightColor = highlightColor,
@@ -1519,8 +1583,8 @@ fun ReaderScreen(
                                 if (ttsState == ReaderTtsState.Speaking && pageBody.isNotEmpty()) {
                                     detectTapGestures { position ->
                                         val layout = pageTextLayout ?: return@detectTapGestures
-                                        val localOffset = layout
-                                            .getOffsetForPosition(position)
+                                        val localOffset = displayMapping
+                                            .rawOffset(layout.getOffsetForPosition(position))
                                             .coerceIn(0, pageBody.lastIndex)
                                         requestTtsStartAtParagraph(pageStartOffset + localOffset)
                                     }
@@ -2585,6 +2649,49 @@ fun ReaderScreen(
                     ).show()
                 }
             },
+            multiVoiceSection = {
+                // Voice names belong to one engine: show and preview what this one can do.
+                val voiceNames = ttsVoices.mapTo(HashSet<String>()) { it.name }
+                val shownPlan = if (voiceNames.isEmpty()) {
+                    ttsVoicePlan
+                } else {
+                    ttsVoicePlan.availableWhere { it in voiceNames }
+                }
+                MultiVoiceSection(
+                    plan = shownPlan,
+                    voices = ttsVoices,
+                    cast = ttsCast.map { shownPlan.cast[it.name] ?: it },
+                    detected = ttsDetectedCast,
+                    scanning = ttsCastScanning,
+                    onEnabledChange = { enabled ->
+                        preferences.setTtsMultiVoice(enabled)
+                        refreshVoicePlan()
+                    },
+                    onRoleVoiceChange = { role, voice ->
+                        TtsVoicePlanStore.saveRole(preferences, role, voice)
+                        refreshVoicePlan()
+                    },
+                    onCastChange = { member ->
+                        castStore.upsert(book.id, member)
+                        ttsCast = castStore.load(book.id)
+                        refreshVoicePlan()
+                    },
+                    onCastRemove = { name ->
+                        castStore.remove(book.id, name)
+                        ttsCast = castStore.load(book.id)
+                        refreshVoicePlan()
+                    },
+                    onPreview = { voice ->
+                        if (ttsController?.preview(voice) != true) {
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.reader_voice_preview_queued),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
+                )
+            },
         )
     }
 
@@ -2972,6 +3079,7 @@ private fun VoiceManagerSheet(
     onTtsRate: (Float) -> Unit,
     onPreview: () -> Unit,
     onOpenTtsSettings: () -> Unit,
+    multiVoiceSection: @Composable () -> Unit,
 ) {
     val scrollState = rememberScrollState()
     var voiceQuery by remember { mutableStateOf("") }
@@ -3010,7 +3118,11 @@ private fun VoiceManagerSheet(
                 modifier = Modifier.padding(top = 4.dp),
             )
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
+            multiVoiceSection()
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+            Spacer(Modifier.height(8.dp))
             Text(
                 text = stringResource(R.string.reader_voice_engine_section),
                 style = MaterialTheme.typography.titleMedium,
@@ -4095,22 +4207,25 @@ private fun measurePreviousRawStart(
  * paints a soft background behind the spoken paragraph.
  */
 private fun ttsFollowHighlightAnnotated(
-    pageBody: String,
+    displayBody: String,
+    mapping: PageIndex.UnwrappedTextMapping,
     pageStartOffset: Int,
     highlight: IntRange?,
     highlightColor: Color,
 ): AnnotatedString {
-    val local = TtsFollowHighlight.overlapInPage(
+    val raw = TtsFollowHighlight.overlapInPage(
         pageStartOffset = pageStartOffset,
-        pageLength = pageBody.length,
+        pageLength = mapping.rawOffset(Int.MAX_VALUE),
         highlight = highlight,
-    ) ?: return AnnotatedString(pageBody)
+    ) ?: return AnnotatedString(displayBody)
+    val start = mapping.displayOffset(raw.first).coerceAtMost(displayBody.length)
+    val end = mapping.displayOffset(raw.last + 1).coerceIn(start, displayBody.length)
     return buildAnnotatedString {
-        append(pageBody)
+        append(displayBody)
         addStyle(
             SpanStyle(background = highlightColor),
-            local.first,
-            local.last + 1,
+            start,
+            end,
         )
     }
 }

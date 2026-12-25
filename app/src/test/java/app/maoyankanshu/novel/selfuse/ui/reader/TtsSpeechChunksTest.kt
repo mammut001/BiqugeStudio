@@ -190,4 +190,14 @@ class TtsSpeechChunksTest {
         assertTrue(TtsUtteranceIds.isSynth("synth-1-2"))
         assertTrue(TtsUtteranceIds.isSpeak("speak-1-2"))
     }
+
+    @Test
+    fun utteranceIds_prefetchIsDistinctFromSynthAndSpeak() {
+        val id = TtsUtteranceIds.prefetch(9, 88)
+        assertEquals(9, TtsUtteranceIds.parseGeneration(id))
+        assertTrue(TtsUtteranceIds.isPrefetch(id))
+        assertFalse(TtsUtteranceIds.isSynth(id))
+        assertFalse(TtsUtteranceIds.isSpeak(id))
+        assertFalse(TtsUtteranceIds.isPrefetch(TtsUtteranceIds.synth(9, 88)))
+    }
 }
