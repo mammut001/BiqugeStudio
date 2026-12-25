@@ -26,8 +26,12 @@ jobs:
           java-version: "17"
           cache: gradle
 
+      # The action's default package list still asks for the removed `tools`
+      # package, which makes sdkmanager exit 1.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Grant execute permission for Gradle wrapper
         run: chmod +x gradlew
@@ -40,3 +44,17 @@ jobs:
           :app:assembleDebug
           --stacktrace
           --no-daemon
+
+      - name: Show failing test and lint details
+        if: failure()
+        run: |
+          grep -h -B3 -A15 "<failure" app/build/test-results/testDebugUnitTest/*.xml | head -n 200 || true
+          grep -A12 'severity="Error"' app/build/reports/lint-results-debug.xml | head -n 200 || true
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: yuejian-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+          if-no-files-found: error
